@@ -1,4 +1,5 @@
-// Merge several PDFs into one (with user-defined order) and split a PDF into parts.
+// Merge several PDFs into one (with user-defined order), split a PDF into parts
+// and change the order of pages in the open document.
 
 // ---------- tiny ZIP writer (store, no compression: PDFs are already compressed) ----------
 const CRC_TABLE = (() => {
@@ -390,13 +391,139 @@ export function initPageTools(api) {
   $('splitGo').onclick = saveAll;
   splitBack.querySelectorAll('[data-close]').forEach((b) => (b.onclick = closeSplit));
 
+  // ================= PAGE ORDER =================
+  const pagesBack = $('pagesDlg');
+  const pgrid = $('pagesGrid');
+  let order = [];            // order[pos] = original page index
+  let pcells = [];           // cell element per original page index
+  let picked = null;         // original index of the selected page (keyboard / click-to-move)
+  let pdrag = null;          // original index being dragged
+  let pagesToken = 0;
+
+  function pagesOpen() { return pagesBack.classList.contains('on'); }
+
+  function openPages() {
+    const cur = api.current();
+    if (!cur) return;
+    api.beforeOpen && api.beforeOpen();
+    const n = cur.pjDoc.numPages;
+    order = Array.from({ length: n }, (_, i) => i);
+    picked = null;
+    buildPageCells(cur.pjDoc, n);
+    pagesBack.classList.add('on');
+    renderPages();
+  }
+  function closePages() { pagesBack.classList.remove('on'); pagesToken++; pgrid.innerHTML = ''; pcells = []; }
+
+  function buildPageCells(pjDoc, n) {
+    const token = ++pagesToken;
+    pgrid.innerHTML = '';
+    pcells = [];
+    for (let i = 0; i < n; i++) {
+      const cell = document.createElement('div');
+      cell.className = 'pcell'; cell.draggable = true; cell.dataset.src = i; cell.tabIndex = 0;
+      cell.innerHTML = `<div class="pthumb"></div>
+        <div class="pctl"><button class="btn ib" data-a="first" title="В начало">⇤</button><button class="btn ib" data-a="left" title="На одну назад">←</button><span class="plab"></span><button class="btn ib" data-a="right" title="На одну вперёд">→</button><button class="btn ib" data-a="last" title="В конец">⇥</button></div>`;
+      cell.querySelector('[data-a=first]').onclick = (e) => { e.stopPropagation(); moveTo(i, 0); };
+      cell.querySelector('[data-a=left]').onclick = (e) => { e.stopPropagation(); moveTo(i, order.indexOf(i) - 1); };
+      cell.querySelector('[data-a=right]').onclick = (e) => { e.stopPropagation(); moveTo(i, order.indexOf(i) + 1); };
+      cell.querySelector('[data-a=last]').onclick = (e) => { e.stopPropagation(); moveTo(i, order.length - 1); };
+      cell.addEventListener('click', () => { picked = picked === i ? null : i; renderPages(); if (picked != null) cell.focus(); });
+      cell.addEventListener('dragstart', (e) => { pdrag = i; cell.classList.add('dragging'); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', 'page' + i); });
+      cell.addEventListener('dragend', () => { pdrag = null; cell.classList.remove('dragging'); clearMarks(); });
+      cell.addEventListener('dragover', (e) => {
+        if (pdrag == null) return;
+        e.preventDefault(); e.stopPropagation();
+        clearMarks();
+        if (pdrag !== i) cell.classList.add(dropAfter(cell, e) ? 'after' : 'before');
+      });
+      cell.addEventListener('drop', (e) => {
+        if (pdrag == null) return;
+        e.preventDefault(); e.stopPropagation();
+        const src = pdrag; pdrag = null;
+        if (src === i) { clearMarks(); return; }
+        const after = dropAfter(cell, e);
+        const from = order.indexOf(src);
+        order.splice(from, 1);
+        let to = order.indexOf(i) + (after ? 1 : 0);
+        order.splice(to, 0, src);
+        picked = src;
+        renderPages();
+      });
+      pcells.push(cell);
+    }
+    (async () => {
+      for (let i = 0; i < n; i++) {
+        if (token !== pagesToken) return;
+        try {
+          const c = await renderThumb(await pjDoc.getPage(i + 1), 110);
+          if (token !== pagesToken) return;
+          pcells[i].querySelector('.pthumb').append(c);
+        } catch (e) { /* ignore */ }
+      }
+    })();
+  }
+  const dropAfter = (cell, e) => { const r = cell.getBoundingClientRect(); return e.clientX > r.left + r.width / 2; };
+  const clearMarks = () => pgrid.querySelectorAll('.pcell').forEach((c) => c.classList.remove('before', 'after'));
+
+  function moveTo(src, pos) {
+    pos = Math.max(0, Math.min(order.length - 1, pos));
+    const from = order.indexOf(src);
+    if (from === pos) return;
+    order.splice(from, 1);
+    order.splice(pos, 0, src);
+    picked = src;
+    renderPages();
+    pcells[src].scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
+  function renderPages() {
+    clearMarks();
+    order.forEach((src, pos) => {
+      const cell = pcells[src];
+      pgrid.append(cell); // re-appending moves the node, thumbnails are kept
+      cell.classList.toggle('moved', src !== pos);
+      cell.classList.toggle('picked', src === picked);
+      cell.querySelector('.plab').innerHTML = src !== pos ? `<b>${pos + 1}</b><s>${src + 1}</s>` : `<b>${pos + 1}</b>`;
+      cell.title = src !== pos ? `Сейчас ${pos + 1}-я, была ${src + 1}-й` : `Страница ${pos + 1}`;
+      cell.querySelector('[data-a=first]').disabled = cell.querySelector('[data-a=left]').disabled = pos === 0;
+      cell.querySelector('[data-a=last]').disabled = cell.querySelector('[data-a=right]').disabled = pos === order.length - 1;
+    });
+    const changed = order.filter((src, pos) => src !== pos).length;
+    $('pagesInfo').textContent = changed ? `Перемещено: ${plural(changed, 'страница', 'страницы', 'страниц')}` : 'Порядок не изменён';
+    $('pagesGo').disabled = !changed;
+    $('pagesReset').disabled = !changed;
+  }
+
+  async function applyPages() {
+    const ord = order.slice();
+    closePages();
+    try { await api.reorderPages(ord); }
+    catch (e) { api.toast('Не удалось переставить страницы: ' + (e.message || e), true, 5000); }
+  }
+
+  $('pagesReverse').onclick = () => { order.reverse(); renderPages(); };
+  $('pagesReset').onclick = () => { order.sort((a, b) => a - b); picked = null; renderPages(); };
+  $('pagesGo').onclick = applyPages;
+  pagesBack.querySelectorAll('[data-close]').forEach((b) => (b.onclick = closePages));
+  pgrid.addEventListener('keydown', (e) => {
+    if (picked == null) return;
+    const pos = order.indexOf(picked);
+    const step = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[e.key];
+    if (step) { e.preventDefault(); moveTo(picked, pos + step); pcells[picked].focus(); }
+    else if (e.key === 'Home') { e.preventDefault(); moveTo(picked, 0); pcells[picked].focus(); }
+    else if (e.key === 'End') { e.preventDefault(); moveTo(picked, order.length - 1); pcells[picked].focus(); }
+  });
+
   // close on Escape / backdrop click
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
     if (mergeOpen()) closeMerge();
     if (splitOpen()) closeSplit();
+    if (pagesOpen()) closePages();
   });
-  [mergeBack, splitBack].forEach((b) => b.addEventListener('pointerdown', (e) => { if (e.target === b) (b === mergeBack ? closeMerge : closeSplit)(); }));
+  const closers = new Map([[mergeBack, closeMerge], [splitBack, closeSplit], [pagesBack, closePages]]);
+  closers.forEach((fn, b) => b.addEventListener('pointerdown', (e) => { if (e.target === b) fn(); }));
 
-  return { openMerge, openSplit, mergeOpen, addMergeFiles, anyOpen: () => mergeOpen() || splitOpen() };
+  return { openMerge, openSplit, openPages, mergeOpen, addMergeFiles, anyOpen: () => mergeOpen() || splitOpen() || pagesOpen() };
 }
