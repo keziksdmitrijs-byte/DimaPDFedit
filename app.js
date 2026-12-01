@@ -119,6 +119,7 @@ async function openBytes(buf, name) {
     $('bSave').disabled = false;
     $('bPrint').disabled = false;
     $('bSplit').disabled = false;
+    $('bPages').disabled = false;
     updateHint();
   } catch (e) {
     console.error(e);
@@ -141,7 +142,17 @@ async function loadBytes(newBytes, fresh = false) {
   closeEditor(); clearSelection();
   if (old) old.destroy();
   if (fresh || views.length !== pj.numPages) await buildViews(fresh);
-  else { for (const v of views) { v.model = undefined; v.blocks = null; } refreshVisible(); }
+  else {
+    // page order may have changed (reorder / undo of a reorder): pick up new page sizes
+    let resized = false;
+    for (const v of views) {
+      v.model = undefined; v.blocks = null;
+      const vp = (await pj.getPage(v.i + 1)).getViewport({ scale: 1 });
+      if (vp.width !== v.w1 || vp.height !== v.h1) { v.w1 = vp.width; v.h1 = vp.height; resized = true; }
+    }
+    if (resized) layout();
+    refreshVisible();
+  }
   $('bUndo').disabled = !undoStack.length;
   $('bRedo').disabled = !redoStack.length;
 }
@@ -862,16 +873,38 @@ window.addEventListener('drop', (e) => {
   openFile(files[0]);
 });
 
-// ---------- merge / split ----------
+// ---------- page order ----------
+// order[i] = old index of the page that should end up at position i
+async function reorderPages(order) {
+  const n = libDoc.getPageCount();
+  if (order.length !== n || new Set(order).size !== n || order.some((x) => !(x >= 0 && x < n))) throw new Error('Неверный порядок страниц');
+  if (order.every((x, i) => x === i)) return false;
+  return commit((doc) => {
+    const pages = doc.getPages();
+    // pages are re-attached directly to the root of the page tree, so copy
+    // attributes they may inherit from intermediate /Pages nodes onto the page itself
+    for (const p of pages) {
+      for (const key of ['Resources', 'MediaBox', 'CropBox', 'Rotate']) {
+        const name = L.PDFName.of(key);
+        if (!p.node.get(name)) { const val = p.node.getInheritableAttribute(name); if (val) p.node.set(name, val); }
+      }
+    }
+    for (let i = pages.length - 1; i >= 0; i--) doc.removePage(i);
+    order.forEach((src, i) => doc.insertPage(i, pages[src]));
+  }, 'Порядок страниц изменён');
+}
+
+// ---------- merge / split / pages ----------
 const pageTools = initPageTools({
   pdfjsLib, PDFDocument,
   pdfjsOptions: (data) => ({ data, cMapUrl: BASE, cMapPacked: true, standardFontDataUrl: BASE, CMapReaderFactory: CMapFactory, StandardFontDataFactory: StdFontFactory, useWorkerFetch: false, isEvalSupported: false }),
   current: () => (bytes ? { bytes, name: fileName, pjDoc } : null),
-  openBytes, saveBlob, toast, setBusy,
+  openBytes, saveBlob, toast, setBusy, reorderPages,
   beforeOpen: () => { closeEditor(); clearSelection(); },
 });
 $('bMerge').onclick = () => pageTools.openMerge();
 $('bSplit').onclick = () => pageTools.openSplit();
+$('bPages').onclick = () => pageTools.openPages();
 
 let rz;
 window.addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(refreshVisible, 200); });
